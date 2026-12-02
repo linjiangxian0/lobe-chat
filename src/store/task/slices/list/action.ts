@@ -51,15 +51,19 @@ const filterToServerVisibility = (
 };
 
 /**
- * `complete` mode paging. The server caps one `task.list` page at 100 rows, so
- * the full list is assembled from consecutive pages; the ceiling bounds the
- * fan-out for very large workspaces (10 requests) — past it the store keeps
- * the real `total` so the list can say it is showing a subset.
+ * `complete` mode paging. The server caps one `task.list` page at 500 rows, so
+ * the full list is assembled from consecutive pages — sequential round trips,
+ * so the page is as large as the server allows; the ceiling bounds the fan-out
+ * for very large workspaces (2 requests) — past it the store keeps the real
+ * `total` so the list can say it is showing a subset.
  */
-export const COMPLETE_TASK_LIST_PAGE_SIZE = 100;
+export const COMPLETE_TASK_LIST_PAGE_SIZE = 500;
 
 /** Page size of the Tasks page's paginated collections (scheduled, "My tasks"). */
 export const TASK_COLLECTION_PAGE_SIZE = 50;
+
+/** How many past runs each row of the scheduled tasks table shows. */
+export const SCHEDULED_TASK_RECENT_RUNS = 5;
 
 export interface ScheduledTaskListOptions {
   agentId?: string;
@@ -68,6 +72,8 @@ export interface ScheduledTaskListOptions {
   limit?: number;
   offset?: number;
   projectId?: string;
+  /** Rows carry their latest N runs and `awaitingHuman`; Home's roll-up asks for none. */
+  recentRuns?: number;
 }
 
 /**
@@ -81,6 +87,7 @@ export const scheduledTaskListQuery = ({
   limit,
   offset,
   projectId,
+  recentRuns,
 }: ScheduledTaskListOptions): TaskListQuery => ({
   agentId: projectId ? undefined : agentId,
   automated: true,
@@ -89,6 +96,8 @@ export const scheduledTaskListQuery = ({
   offset,
   orderBy: 'updatedAt',
   projectId,
+  // Left out of the query (and its key) when unset, so Home's roll-up keeps its entry.
+  ...(recentRuns ? { recentRuns } : {}),
   visibility: 'all',
 });
 export const COMPLETE_TASK_LIST_MAX_ITEMS = 1000;
@@ -112,6 +121,51 @@ export interface TaskCollectionSyncResult extends ReplicaSyncResult {
   queryKey?: string;
 }
 
+/** What a batch overlay needs to know about the collection it patches. */
+export interface CollectionQueryShape {
+  /** The collection is one agent's tasks (assignee filter). */
+  agentId?: string;
+  /** The collection lists archived rows ("Show archived"); undefined when unknown. */
+  includeArchived?: boolean;
+  /** "My tasks" narrowing. */
+  scope?: 'assigned' | 'created';
+}
+
+/** A batch overlay's patch of one task; `undefined` takes the row out of the collection. */
+export type CollectionTasksPatch = (
+  task: CollectionTask,
+  query: CollectionQueryShape,
+) => CollectionTask | undefined;
+
+export interface CollectionTasksOptimistic {
+  /** Keep the rows in `keep` (id → final patch; default: every id, original patch). */
+  commit: (keep?: ReadonlyMap<string, CollectionTasksPatch>) => void;
+  rollback: () => void;
+}
+
+/**
+ * The query behind a list / board entry, read back from its key (the
+ * canonical JSON `stableQueryKey` writes). A key that does not parse — or a
+ * persisted row patched without its key — reports nothing.
+ */
+const collectionQueryShape = (queryKey?: string): CollectionQueryShape => {
+  if (!queryKey) return {};
+  try {
+    const query = JSON.parse(queryKey) as {
+      agentId?: unknown;
+      includeArchived?: unknown;
+      scope?: unknown;
+    };
+    return {
+      agentId: typeof query?.agentId === 'string' ? query.agentId : undefined,
+      includeArchived: query?.includeArchived === true,
+      scope: query?.scope === 'assigned' || query?.scope === 'created' ? query.scope : undefined,
+    };
+  } catch {
+    return {};
+  }
+};
+
 type Setter = StoreSetter<TaskStore>;
 
 export const createTaskListSlice = (set: Setter, get: () => TaskStore, _api?: unknown) =>
@@ -134,6 +188,7 @@ export class TaskListSliceActionImpl {
       get,
       merge: (incoming, _confirmed, query) => ({
         items: incoming.data,
+        ...(query.projectId && { projectId: query.projectId }),
         ...(query.statuses && { statuses: query.statuses }),
         total: incoming.total,
       }),
@@ -150,6 +205,7 @@ export class TaskListSliceActionImpl {
         ...(query.excludeStatuses && { excludeStatuses: query.excludeStatuses }),
         groupBy: query.groupBy,
         groups: incoming.data,
+        ...(query.projectId && { projectId: query.projectId }),
       }),
       set,
       stateKey: 'taskGroupListReplica',
@@ -166,6 +222,7 @@ export class TaskListSliceActionImpl {
       includeArchived: query.includeArchived,
       orderBy: query.orderBy,
       projectId: query.projectId,
+      ...(query.recentRuns && { recentRuns: query.recentRuns }),
       ...(query.scope && { scope: query.scope }),
       statuses: query.statuses,
       visibility: filterToServerVisibility(query.visibility),
@@ -184,7 +241,9 @@ export class TaskListSliceActionImpl {
       ...(query.filter && { filter: query.filter }),
       ...(query.groupBy === 'status'
         ? { groups: DEFAULT_KANBAN_GROUPS }
-        : { groupBy: query.groupBy }),
+        : query.groupBy.startsWith('label:')
+          ? { groupBy: 'label' as const, labelGroupId: query.groupBy.slice('label:'.length) }
+          : { groupBy: query.groupBy as 'assignee' | 'member' | 'priority' | 'project' }),
       includeArchived: query.includeArchived,
       projectId: query.projectId,
       scope: query.scope,
@@ -253,6 +312,95 @@ export class TaskListSliceActionImpl {
         void this.#taskGroupList.patchStoredEntity<CollectionTask>(taskId, fn);
       },
       rollback: () => tokens.forEach((token) => token.rollback()),
+    };
+  };
+
+  /**
+   * `internal_beginCollectionTaskOptimistic` for a whole selection (the list's
+   * batch actions): ONE overlay per loaded list / board that holds any of
+   * `ids`, applying `fn` to each of them — a 500-task batch is one store write
+   * per collection, not one per task. `fn` returning `undefined` takes the row
+   * out (delete, archive in a list that hides archived rows); it is told
+   * whether the collection shows archived rows.
+   *
+   * `commit(keep)` settles with the rows the server actually changed: `keep`
+   * maps those ids to their final patch (default: `fn` for every id), so a
+   * failed or skipped row falls back to its confirmed value while the others
+   * stay as shown until the refresh lands — persisted, unloaded lists and
+   * boards get the same change. `rollback` restores every collection exactly.
+   */
+  internal_beginCollectionTasksOptimistic = (
+    ids: readonly string[],
+    fn: CollectionTasksPatch,
+  ): CollectionTasksOptimistic => {
+    const wanted = new Set(ids);
+    const { taskGroupListMap, taskListMap } = this.#get();
+    const applyTo =
+      <TValue>(
+        entity: {
+          map: (data: TValue, id: string, fn: (task: any) => any) => TValue | undefined;
+        },
+        patches: ReadonlyMap<string, CollectionTasksPatch>,
+        query: CollectionQueryShape,
+      ) =>
+      (data: TValue): TValue => {
+        let next = data;
+        for (const [id, patch] of patches) {
+          // Task adapters drop a row, never the whole value; keep it if one did.
+          next = entity.map(next, id, (task: CollectionTask) => patch(task, query)) ?? next;
+        }
+        return next;
+      };
+    const all = new Map(ids.map((id) => [id, fn] as const));
+
+    const listKeys = Object.entries(taskListMap)
+      .filter(([, value]) => value.items.some((task) => wanted.has(task.id)))
+      .map(([key]) => key);
+    const groupKeys = Object.entries(taskGroupListMap)
+      .filter(([, value]) =>
+        value.groups.some((group) => group.tasks.some((task) => wanted.has(task.id))),
+      )
+      .map(([key]) => key);
+
+    const listTokens = listKeys.map((key) => ({
+      key,
+      token: this.#taskList.beginOptimistic(
+        key,
+        applyTo(taskListEntity, all, collectionQueryShape(key)),
+      ),
+    }));
+    const groupTokens = groupKeys.map((key) => ({
+      key,
+      token: this.#taskGroupList.beginOptimistic(
+        key,
+        applyTo(taskGroupListEntity, all, collectionQueryShape(key)),
+      ),
+    }));
+
+    let settled = false;
+    return {
+      commit: (keep = all) => {
+        if (settled) return;
+        settled = true;
+        for (const { key, token } of listTokens)
+          token.commit(applyTo(taskListEntity, keep, collectionQueryShape(key)));
+        for (const { key, token } of groupTokens)
+          token.commit(applyTo(taskGroupListEntity, keep, collectionQueryShape(key)));
+        if (keep.size === 0) return;
+        // Persisted lists and boards that are not loaded: one pass over the
+        // stored rows per resource, whatever the selection size.
+        void this.#taskList.patchStoredRows((data) =>
+          applyTo(taskListEntity, keep, collectionQueryShape())(data),
+        );
+        void this.#taskGroupList.patchStoredRows((data) =>
+          applyTo(taskGroupListEntity, keep, collectionQueryShape())(data),
+        );
+      },
+      rollback: () => {
+        if (settled) return;
+        settled = true;
+        for (const { token } of [...listTokens, ...groupTokens]) token.rollback();
+      },
     };
   };
 
@@ -551,7 +699,7 @@ export class TaskListSliceActionImpl {
         }
       : undefined;
     const queryKey = query ? taskListQueryKey(query) : undefined;
-    // No refetch on focus: a `complete` list walks up to ten pages per sync.
+    // No refetch on focus: a `complete` list walks up to two pages per sync.
     const sync = this.#taskList.useSync(query, { enabled, revalidateOnFocus: false });
     return this.#toSyncResult(
       sync,

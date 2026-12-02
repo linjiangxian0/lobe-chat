@@ -17,11 +17,14 @@ import { taskExecutor } from '@lobechat/builtin-tool-task/client/executor';
 import { videoGenerationExecutor } from '@lobechat/builtin-tool-video-generation/executor';
 
 import type { IBuiltinToolExecutor } from '../types';
+import { artboardHookExecutor } from './artboard';
 import {
   ampExecutor,
+  antigravityExecutor,
   claudeCodeExecutor,
   codeBuddyExecutor,
   codexExecutor,
+  copilotExecutor,
   cursorExecutor,
   devinExecutor,
   droidExecutor,
@@ -50,9 +53,11 @@ export const builtinToolExecutors = [
   // Hook-only executors for heterogeneous CLI agents —
   // observe their shell tool results via `onAfterCall` (never invoked).
   ampExecutor,
+  antigravityExecutor,
   claudeCodeExecutor,
   codeBuddyExecutor,
   codexExecutor,
+  copilotExecutor,
   cursorExecutor,
   droidExecutor,
   devinExecutor,
@@ -63,6 +68,7 @@ export const builtinToolExecutors = [
   qoderExecutor,
   traeExecutor,
   agentBuilderExecutor,
+  artboardHookExecutor,
   agentDocumentsExecutor,
   agentManagementExecutor,
   attachmentsExecutor,
